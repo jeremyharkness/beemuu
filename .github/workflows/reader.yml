@@ -1,0 +1,25 @@
+name: Windows reader
+on:
+  push:
+    branches: [build/windows-reader]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run build:auto-update
+      - run: cargo test --locked --release --features tauri/custom-protocol
+        working-directory: src-tauri
+      - run: cargo build --locked --release --features tauri/custom-protocol
+        working-directory: src-tauri
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeeEmUu-reader
+          path: src-tauri/target/release/beeemuu.exe
+          if-no-files-found: error
