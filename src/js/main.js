@@ -925,8 +925,14 @@ async function selectModule(address) {
   await loadOracle(address);
 }
 
+let faultReadSequence = 0;
 async function readFaults() {
   if (selectedAddress == null) return;
+  const address = selectedAddress;
+  const sequence = ++faultReadSequence;
+  const isCurrent = () => selectedAddress === address && sequence === faultReadSequence;
+  lastDtcs = [];
+  faultMemoryRead = false;
   const tbody = $("fault-rows");
   tbody.innerHTML = "<tr><td colspan='3' class='muted'>Reading…</td></tr>";
 
@@ -989,7 +995,13 @@ async function readFaults() {
   }
 
   try {
-    const dtcs = await invoke("read_faults", { address: selectedAddress });
+    const dtcs = await invoke("read_faults", { address });
+    if (!isCurrent()) return;
+    const module = modules.find((x) => x.address === address);
+    if (module && module.fault_count !== dtcs.length) {
+      module.fault_count = dtcs.length;
+      renderTree();
+    }
     lastDtcs = dtcs;
     faultMemoryRead = true;
     window.beeemuuV3._notify();
@@ -1014,9 +1026,10 @@ async function readFaults() {
         log("DTC history record skipped: " + recErr);
       }
     }
+    if (!isCurrent()) return;
     if (dtcs.length === 0) {
-      tbody.innerHTML = `<tr><td colspan='3' class='fault-ok'>No faults stored. <span class="muted">This module's fault memory is clear — a useful baseline. Try scanning other modules (DME, EGS, DSC) to confirm the vehicle's overall health.</span></td></tr>`;
-      return;
+      tbody.innerHTML = "<tr><td colspan='3' class='fault-ok'>No matching faults reported on this read. Some tests may not have run yet.</td></tr>";
+      return 0;
     }
     tbody.innerHTML = "";
     for (const d of dtcs) {
@@ -1038,7 +1051,9 @@ async function readFaults() {
     // failure hides the banner silently rather than breaking the
     // DTC read flow.
     await renderHistoryCallout(dtcs);
+    if (isCurrent()) return dtcs.length;
   } catch (e) {
+    if (!isCurrent()) return;
     tbody.innerHTML = `<tr><td colspan='3' class='muted'>Read failed: ${escapeHtml(String(e))}</td></tr>`;
   }
 }
@@ -1695,19 +1710,33 @@ $("btn-obd-pid-scan").addEventListener("click", async () => {
   }
 });
 
+let clearingFaults = false;
 $("btn-clear-faults").addEventListener("click", async () => {
-  if (selectedAddress == null) return;
+  if (clearingFaults || !connected || selectedAddress == null) return;
   if (sessionReplay) { log("Cannot clear faults in session replay."); return; }
-  const m = modules.find((x) => x.address === selectedAddress);
-  if (!await window.beeemuuDialog.ask(`Clear the fault memory of ${m.name}? Stored freeze-frame data will be lost.`)) return;
+  const address = selectedAddress;
+  const m = modules.find((x) => x.address === address);
+  if (!m?.present) return;
+  const stillSelected = () => connected && !sessionReplay && selectedAddress === address && modules.includes(m);
+  clearingFaults = true;
+  $("btn-clear-faults").disabled = true;
   try {
-    await invoke("clear_faults", { address: selectedAddress });
-    log(`${m.name}: fault memory cleared`);
-    m.fault_count = 0;
-    renderTree();
-    await readFaults();
+    if (!await window.beeemuuDialog.ask(`Clear the fault memory of ${m.name} (0x${address.toString(16).toUpperCase().padStart(2, "0")})? Stored freeze-frame data will be lost.`)) return;
+    if (!stillSelected()) { log("Clear cancelled. The selected module or connection changed."); return; }
+    await invoke("clear_faults", { address });
+    if (!stillSelected()) { log(m.name + " acknowledged the clear. Read this module again to verify."); return; }
+    log(m.name + " acknowledged the clear. Reading fault memory again...");
+    const count = await readFaults();
+    if (!stillSelected()) return;
+    renderBeginnerFaultSummary();
+    log(count == null
+      ? m.name + " acknowledged the clear. Recheck incomplete."
+      : m.name + " acknowledged the clear. Faults reported on recheck: " + count);
   } catch (e) {
-    log("Clear failed: " + e);
+    log(m.name + ": " + String(e));
+  } finally {
+    clearingFaults = false;
+    $("btn-clear-faults").disabled = !connected || sessionReplay || selectedAddress == null;
   }
 });
 

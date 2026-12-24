@@ -157,14 +157,23 @@ fn parse_uds_faults(response: &[u8]) -> PResult<Vec<Dtc>> {
     Ok(faults)
 }
 
-/// Read stored faults. KWP: 18 02 FF FF -> 58 n [hi lo status]*
+enum FaultProtocol {
+    Kwp,
+    Uds,
+}
+
 pub fn read_dtcs(t: &mut dyn Transport, target: u8) -> PResult<Vec<Dtc>> {
+    read_fault_memory(t, target).map(|(_, faults)| faults)
+}
+
+/// Return the protocol proven by this ECU's response, even for an empty list.
+fn read_fault_memory(t: &mut dyn Transport, target: u8) -> PResult<(FaultProtocol, Vec<Dtc>)> {
     let resp = match service(t, target, &[0x18, 0x02, 0xFF, 0xFF]) {
         // Only an explicit rejection of this service selects UDS. Preserve
         // legacy replies, timeouts, access errors and other negative responses.
         Err(e) if nrc_from_error(&e) == Some((0x18, 0x11)) => {
             let response = service(t, target, &[0x19, 0x02, 0x0D])?;
-            return parse_uds_faults(&response);
+            return parse_uds_faults(&response).map(|faults| (FaultProtocol::Uds, faults));
         }
         result => result?,
     };
@@ -172,6 +181,9 @@ pub fn read_dtcs(t: &mut dyn Transport, target: u8) -> PResult<Vec<Dtc>> {
         return Err(format!("Unexpected DTC response: {:02X?}", resp));
     }
     let count = resp[1] as usize;
+    if resp.len() < 2 + 3 * count {
+        return Err("Incomplete KWP fault record".into());
+    }
     let mut dtcs = Vec::with_capacity(count);
     let mut i = 2;
     while i + 2 < resp.len() && dtcs.len() < count {
@@ -185,16 +197,23 @@ pub fn read_dtcs(t: &mut dyn Transport, target: u8) -> PResult<Vec<Dtc>> {
         });
         i += 3;
     }
-    Ok(dtcs)
+    Ok((FaultProtocol::Kwp, dtcs))
 }
 
-/// Clear all faults. KWP: 14 FF FF -> 54
+/// Choose the group width with a fresh read under the same transport lock.
+/// A lost acknowledgement is ambiguous. Never retry a write in another format.
 pub fn clear_dtcs(t: &mut dyn Transport, target: u8) -> PResult<()> {
-    let resp = service(t, target, &[0x14, 0xFF, 0xFF])?;
-    if resp.first() == Some(&0x54) {
-        Ok(())
-    } else {
-        Err(format!("Unexpected clear response: {:02X?}", resp))
+    let (protocol, _) = read_fault_memory(t, target)
+        .map_err(|e| format!("Clear not sent. Could not read fault memory: {e}"))?;
+    let request: &[u8] = match protocol {
+        FaultProtocol::Kwp => &[0x14, 0xFF, 0xFF],
+        FaultProtocol::Uds => &[0x14, 0xFF, 0xFF, 0xFF],
+    };
+    match service(t, target, request) {
+        Ok(reply) if reply.as_slice() == [0x54] => Ok(()),
+        Err(e) if matches!(nrc_from_error(&e), Some((0x14, nrc)) if nrc != 0x78) => Err(e),
+        Err(e) => Err(format!("Clear outcome unknown. Read fault memory again. {e}")),
+        Ok(_) => Err("Unexpected clear reply. Outcome unknown. Read fault memory again.".into()),
     }
 }
 
@@ -464,6 +483,59 @@ mod tests {
         assert!(parse_uds_faults(&[0x59, 2, 0]).is_err());
         assert!(parse_uds_faults(&[0x59, 1, 0xFF]).is_err());
         assert!(parse_uds_faults(&[0x59, 2, 0xFF, 1, 2, 3]).is_err());
+    }
+
+    #[test]
+    fn confirmed_uds_read_selects_one_uds_clear_then_reads_recurring_faults() {
+        let unsupported = vec![0x7F, 0x18, 0x11];
+        let reply = vec![0x59, 0x02, 0xFF, 3, 0, 0x20, 0x0F];
+        let mut t = ScriptedTransport::new(vec![
+            unsupported.clone(), reply.clone(), vec![0x54], unsupported, reply,
+        ]);
+        clear_dtcs(&mut t, 0x40).unwrap();
+        assert_eq!(read_dtcs(&mut t, 0x40).unwrap()[0].code, "030020");
+        let kwp = vec![0x18, 2, 255, 255];
+        let uds = vec![0x19, 2, 0x0D];
+        assert_eq!(t.requests, [
+            kwp.clone(), uds.clone(), vec![0x14, 255, 255, 255], kwp, uds,
+        ]);
+    }
+
+    #[test]
+    fn legacy_clear_preserves_group_width_and_empty_readback() {
+        let mut t = ScriptedTransport::new(vec![
+            vec![0x58, 1, 0x2A, 0x82, 8], vec![0x54], vec![0x58, 0],
+        ]);
+        clear_dtcs(&mut t, 0x60).unwrap();
+        assert!(read_dtcs(&mut t, 0x60).unwrap().is_empty());
+        assert_eq!(t.requests[1], vec![0x14, 255, 255]);
+        assert_eq!(t.requests.len(), 3);
+    }
+
+    #[test]
+    fn failed_or_malformed_reads_never_send_a_clear() {
+        for replies in [
+            vec![], vec![vec![0x58, 1, 0]], vec![vec![0x7F, 0x18, 0x33]],
+            vec![vec![0x7F, 0x18, 0x11], vec![0x59, 2, 0xFF, 1]],
+            vec![vec![0x7F, 0x18, 0x11], vec![0x7F, 0x19, 0x22]],
+        ] {
+            let mut t = ScriptedTransport::new(replies);
+            assert!(clear_dtcs(&mut t, 0x40).unwrap_err().contains("not sent"));
+            assert!(t.requests.iter().all(|r| r[0] != 0x14));
+        }
+    }
+
+    #[test]
+    fn clear_rejection_or_missing_ack_never_retries() {
+        for reply in [None, Some(vec![0x54, 1]), Some(vec![0x7F, 0x14, 0x13]),
+                      Some(vec![0x7F, 0x14, 0x22]), Some(vec![0x7F, 0x14, 0x78])] {
+            let mut script = vec![vec![0x7F, 0x18, 0x11], vec![0x59, 2, 0x4F]];
+            script.extend(reply);
+            let mut t = ScriptedTransport::new(script);
+            assert!(clear_dtcs(&mut t, 0x40).is_err());
+            assert_eq!(t.requests.len(), 3);
+            assert_eq!(t.requests[2], vec![0x14, 255, 255, 255]);
+        }
     }
 
     fn obd_resp(pid: u8, data: &[u8]) -> Vec<u8> {
