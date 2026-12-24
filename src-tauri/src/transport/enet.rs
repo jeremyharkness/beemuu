@@ -317,6 +317,7 @@ impl Transport for EnetTransport {
         // remembered so a timeout can explain itself instead of reporting
         // silence the car never produced.
         let mut ignored: Vec<u16> = Vec::new();
+        let started = Instant::now();
         loop {
             let (ctrl, data) = match self.read_msg() {
                 Ok(msg) => msg,
@@ -344,6 +345,19 @@ impl Transport for EnetTransport {
                 continue;
             }
             let uds = &data[2..];
+            // A late reply can arrive while another ECU is being queried.
+            // Never choose a fault protocol or acknowledge a clear using
+            // a different ECU's frame, tester address or service.
+            if let Some(sid @ (0x14 | 0x18 | 0x19)) = payload.first().copied() {
+                let matches_service = uds[0] == sid + 0x40
+                    || (uds[0] == 0x7F && uds.get(1) == Some(&sid));
+                if data[0] != target || data[1] != TESTER || !matches_service {
+                    if started.elapsed() >= self.read_timeout {
+                        return Err(TransportError::Timeout);
+                    }
+                    continue;
+                }
+            }
             // UDS responsePending (7F xx 78): keep waiting
             if uds.len() >= 3 && uds[0] == 0x7F && uds[2] == 0x78 {
                 continue;
@@ -516,6 +530,28 @@ mod tests {
     /// Short read timeout so the timeout paths cost 300 ms, not 3 s.
     fn connect(addr: &str) -> EnetTransport {
         EnetTransport::open_with(addr, Duration::from_millis(300)).expect("connect")
+    }
+
+    #[test]
+    fn fault_read_ignores_late_replies_for_other_modules_testers_and_services() {
+        let addr = scripted_gateway(vec![
+            (CTRL_DIAG, vec![0x29, TESTER, 0x59, 2, 255, 1, 2, 3, 1]),
+            (CTRL_DIAG, vec![0x18, 0xF1, 0x59, 2, 255, 4, 5, 6, 1]),
+            (CTRL_DIAG, vec![0x18, TESTER, 0x7F, 0x18, 0x11]),
+            (CTRL_DIAG, vec![0x18, TESTER, 0x59, 2, 255]),
+        ], Duration::from_millis(600));
+        let mut t = connect(&addr);
+        assert_eq!(t.request(0x18, &[0x19, 2, 1]).unwrap(), vec![0x59, 2, 255]);
+    }
+
+    #[test]
+    fn clear_never_accepts_another_modules_acknowledgement() {
+        let addr = scripted_gateway(vec![
+            (CTRL_DIAG, vec![0x29, TESTER, 0x54]),
+            (CTRL_DIAG, vec![0x18, TESTER, 0x7F, 0x14, 0x22]),
+        ], Duration::from_millis(600));
+        let mut t = connect(&addr);
+        assert_eq!(t.request(0x18, &[0x14, 255, 255, 255]).unwrap(), vec![0x7F, 0x14, 0x22]);
     }
 
     #[test]
