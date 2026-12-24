@@ -746,6 +746,7 @@ $("btn-connect").addEventListener("click", async () => {
       sessionReplay = false;
       modules = [];
       selectedAddress = null;
+      hideFaultHistory();
       lastVehicleInfo = null;
       lastTraffic = [];
       lastLiveValues = [];
@@ -766,6 +767,7 @@ $("btn-connect").addEventListener("click", async () => {
       sessionReplay = false;
       modules = [];
       selectedAddress = null;
+      hideFaultHistory();
       lastVehicleInfo = null;
       lastTraffic = [];
       lastLiveValues = [];
@@ -854,6 +856,8 @@ $("btn-scan").addEventListener("click", async () => {
   $("ecu-tree").innerHTML = "<li class='tree-empty'>Identifying control units…</li>";
   try {
     modules = await invoke("scan_modules");
+    ++faultReadSequence;
+    hideFaultHistory();
     faultMemoryRead = false;
     lastDtcs = [];
     const status = await invoke("security_status");
@@ -930,6 +934,7 @@ async function readFaults() {
   if (selectedAddress == null) return;
   const address = selectedAddress;
   const sequence = ++faultReadSequence;
+  hideFaultHistory();
   const isCurrent = () => selectedAddress === address && sequence === faultReadSequence;
   lastDtcs = [];
   faultMemoryRead = false;
@@ -1006,6 +1011,9 @@ async function readFaults() {
     faultMemoryRead = true;
     window.beeemuuV3._notify();
     window.dispatchEvent(new CustomEvent("beemuu:fault-read", { detail: { address: selectedAddress, dtcs } }));
+    // Query before appending this read so it cannot count as its own history.
+    if (dtcs.length) await renderHistoryCallout(dtcs, address, isCurrent);
+    if (!isCurrent()) return;
     // v0.12.0 Fault Memory: record this read to the local history if the
     // user opted in. Best-effort — a recording failure (e.g. home dir not
     // writable, slice 2 PR #144 not yet merged) should not break the
@@ -1045,12 +1053,6 @@ async function readFaults() {
       appendWiringCard(tr, d.code);
       tbody.appendChild(tr);
     }
-    // v0.12.0 Fault Memory (slice 5): if the local history has
-    // past occurrences of any DTC the user just read, surface a
-    // "seen before" banner under the table. Best-effort — a query
-    // failure hides the banner silently rather than breaking the
-    // DTC read flow.
-    await renderHistoryCallout(dtcs);
     if (isCurrent()) return dtcs.length;
   } catch (e) {
     if (!isCurrent()) return;
@@ -1066,7 +1068,7 @@ async function readFaults() {
 //
 // Best-effort: any failure (no Tauri backend, no history file, query
 // error) hides the callout silently rather than breaking the DTC read.
-async function renderHistoryCallout(dtcs) {
+function hideFaultHistory() {
   const banner = $("fault-history-callout");
   const list = $("fault-history-callout-list");
   if (!banner || !list) return;
@@ -1074,7 +1076,12 @@ async function renderHistoryCallout(dtcs) {
   banner.classList.add("hidden");
   list.innerHTML = "";
   lastRecurringCallouts = [];
-  if (!Array.isArray(dtcs) || dtcs.length === 0) return;
+}
+
+async function renderHistoryCallout(dtcs, address, isCurrent) {
+  const banner = $("fault-history-callout");
+  const list = $("fault-history-callout-list");
+  if (!banner || !list) return;
   if (!window.beeemuuDtcHistory || typeof window.beeemuuDtcHistory.queryDtcHistory !== "function") return;
   if (!window.beeemuuRecurringDtc || typeof window.beeemuuRecurringDtc.computeCallout !== "function") return;
   let summary;
@@ -1084,7 +1091,9 @@ async function renderHistoryCallout(dtcs) {
   } catch (_) {
     return; // best-effort: query failed → no banner
   }
-  const rows = window.beeemuuRecurringDtc.computeCallout(dtcs, summary, Date.now());
+  if (!isCurrent()) return;
+  const current = dtcs.map(d => ({ ...d, address }));
+  const rows = window.beeemuuRecurringDtc.computeCallout(current, summary, Date.now());
   lastRecurringCallouts = Array.isArray(rows) ? rows : [];
   if (!rows || rows.length === 0) return;
   banner.classList.remove("hidden");
